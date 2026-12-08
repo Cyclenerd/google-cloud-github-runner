@@ -97,45 +97,96 @@ class TestGitHubClient:
 
     @patch('app.clients.github_client.requests.post')
     @patch.object(GitHubClient, 'get_installation_access_token')
-    def test_get_registration_token_for_repo(self, mock_install_token, mock_post, mock_env_vars):
-        """Test getting registration token for a repository."""
+    def test_generate_jit_config_for_repo(self, mock_install_token, mock_post, mock_env_vars):
+        """JIT config for a repository uses the repo endpoint and the default group."""
         mock_install_token.return_value = "INSTALL_TOKEN"
-        mock_response = MagicMock()
-        mock_response.json.return_value = {'token': 'REG_TOKEN'}
-        mock_post.return_value = mock_response
+        mock_post.return_value.json.return_value = {'encoded_jit_config': 'JIT', 'runner': {'id': 7}}
 
         client = GitHubClient()
-        token = client.get_registration_token(repo_name='owner/repo')
+        result = client.generate_jit_config('gcp-runner-abc', ['gcp-ubuntu-24.04'], repo_name='owner/repo')
 
-        assert token == 'REG_TOKEN'
-        mock_post.assert_called_once()
+        assert result == ('JIT', 7)
         args, kwargs = mock_post.call_args
-        assert 'repos/owner/repo' in args[0]
+        assert args[0] == 'https://api.github.com/repos/owner/repo/actions/runners/generate-jitconfig'
+        assert kwargs['json'] == {
+            'name': 'gcp-runner-abc',
+            'runner_group_id': 1,
+            'labels': ['gcp-ubuntu-24.04'],
+            'work_folder': '_work',
+        }
 
     @patch('app.clients.github_client.requests.post')
     @patch.object(GitHubClient, 'get_installation_access_token')
-    def test_get_registration_token_for_org(self, mock_install_token, mock_post, mock_env_vars):
-        """Test getting registration token for an organization."""
+    def test_generate_jit_config_for_org(self, mock_install_token, mock_post, mock_env_vars):
+        """JIT config for an organization uses the org endpoint."""
         mock_install_token.return_value = "INSTALL_TOKEN"
-        mock_response = MagicMock()
-        mock_response.json.return_value = {'token': 'ORG_TOKEN'}
-        mock_post.return_value = mock_response
+        mock_post.return_value.json.return_value = {'encoded_jit_config': 'ORG_JIT', 'runner': {'id': 8}}
 
         client = GitHubClient()
-        token = client.get_registration_token(org_name='my-org')
+        result = client.generate_jit_config('gcp-runner-abc', ['gcp-ubuntu-24.04'], org_name='my-org')
 
-        assert token == 'ORG_TOKEN'
+        assert result == ('ORG_JIT', 8)
         args, kwargs = mock_post.call_args
-        assert 'orgs/my-org' in args[0]
+        assert args[0] == 'https://api.github.com/orgs/my-org/actions/runners/generate-jitconfig'
+        assert kwargs['json']['runner_group_id'] == 1
+
+    @patch('app.clients.github_client.requests.get')
+    @patch('app.clients.github_client.requests.post')
+    @patch.object(GitHubClient, 'get_installation_access_token')
+    def test_generate_jit_config_resolves_runner_group(
+        self, mock_install_token, mock_post, mock_get, mock_env_vars, monkeypatch
+    ):
+        """GITHUB_RUNNER_GROUP is resolved to its ID once and cached."""
+        monkeypatch.setenv('GITHUB_RUNNER_GROUP', 'platform-runners')
+        mock_install_token.return_value = "INSTALL_TOKEN"
+        mock_get.return_value.json.return_value = {
+            'runner_groups': [{'id': 1, 'name': 'Default'}, {'id': 5, 'name': 'platform-runners'}]
+        }
+        mock_post.return_value.json.return_value = {'encoded_jit_config': 'JIT', 'runner': {'id': 9}}
+
+        client = GitHubClient()
+        client.generate_jit_config('gcp-runner-a', ['gcp-x'], org_name='my-org')
+        client.generate_jit_config('gcp-runner-b', ['gcp-x'], org_name='my-org')
+
+        assert mock_post.call_args.kwargs['json']['runner_group_id'] == 5
+        mock_get.assert_called_once()
+        assert mock_get.call_args.args[0] == 'https://api.github.com/orgs/my-org/actions/runner-groups'
+
+    @patch('app.clients.github_client.requests.get')
+    @patch('app.clients.github_client.requests.post')
+    @patch.object(GitHubClient, 'get_installation_access_token')
+    def test_generate_jit_config_unknown_runner_group(
+        self, mock_install_token, mock_post, mock_get, mock_env_vars, monkeypatch
+    ):
+        """An unknown runner group fails before any runner is registered."""
+        monkeypatch.setenv('GITHUB_RUNNER_GROUP', 'missing')
+        mock_install_token.return_value = "INSTALL_TOKEN"
+        mock_get.return_value.json.return_value = {'runner_groups': [{'id': 1, 'name': 'Default'}]}
+
+        client = GitHubClient()
+        with pytest.raises(ValueError, match="Runner group 'missing' not found"):
+            client.generate_jit_config('gcp-runner-a', ['gcp-x'], org_name='my-org')
+        mock_post.assert_not_called()
 
     @patch.object(GitHubClient, 'get_installation_access_token')
-    def test_get_registration_token_no_params(self, mock_install_token, mock_env_vars):
+    def test_generate_jit_config_no_params(self, mock_install_token, mock_env_vars):
         """Test that ValueError is raised when neither org nor repo is provided."""
         mock_install_token.return_value = "FAKE_TOKEN"
         client = GitHubClient()
 
         with pytest.raises(ValueError, match="Either org_name or repo_name must be provided"):
-            client.get_registration_token()
+            client.generate_jit_config('gcp-runner-a', ['gcp-x'])
+
+    @patch('app.clients.github_client.requests.delete')
+    @patch.object(GitHubClient, 'get_installation_access_token')
+    def test_delete_runner(self, mock_install_token, mock_delete, mock_env_vars):
+        """Test deleting a runner registration by ID."""
+        mock_install_token.return_value = "INSTALL_TOKEN"
+
+        client = GitHubClient()
+        client.delete_runner(7, org_name='my-org')
+
+        assert mock_delete.call_args.args[0] == 'https://api.github.com/orgs/my-org/actions/runners/7'
 
     def test_get_private_key_no_source(self):
         """Test that ValueError is raised when no private key source is configured."""
@@ -160,44 +211,44 @@ class TestGitHubClientDeliveryIdLogging:
 
     @patch("app.clients.github_client.requests.post")
     @patch.object(GitHubClient, "get_installation_access_token")
-    def test_registration_token_for_repo_logs_delivery_id(
+    def test_jit_config_for_repo_logs_delivery_id(
         self, mock_install_token, mock_post, mock_env_vars, caplog
     ):
-        """Test that delivery_id is logged when getting a registration token for a repo."""
+        """Test that delivery_id is logged when generating a JIT config for a repo."""
         mock_install_token.return_value = "INSTALL_TOKEN"
         mock_response = MagicMock()
-        mock_response.json.return_value = {"token": "REG_TOKEN"}
+        mock_response.json.return_value = {"encoded_jit_config": "JIT", "runner": {"id": 1}}
         mock_post.return_value = mock_response
 
         client = GitHubClient()
 
         with caplog.at_level(logging.INFO, logger="app.clients.github_client"):
-            client.get_registration_token(
-                repo_name="owner/repo", delivery_id="gh-repo-delivery-001"
+            client.generate_jit_config(
+                "gcp-runner-a", ["gcp-x"], repo_name="owner/repo", delivery_id="gh-repo-delivery-001"
             )
 
         assert any(
             "gh-repo-delivery-001" in r.message for r in caplog.records
-        ), "delivery_id not found in log for repo registration token"
+        ), "delivery_id not found in log for repo JIT config"
 
     @patch("app.clients.github_client.requests.post")
     @patch.object(GitHubClient, "get_installation_access_token")
-    def test_registration_token_for_org_logs_delivery_id(
+    def test_jit_config_for_org_logs_delivery_id(
         self, mock_install_token, mock_post, mock_env_vars, caplog
     ):
-        """Test that delivery_id is logged when getting a registration token for an org."""
+        """Test that delivery_id is logged when generating a JIT config for an org."""
         mock_install_token.return_value = "INSTALL_TOKEN"
         mock_response = MagicMock()
-        mock_response.json.return_value = {"token": "ORG_TOKEN"}
+        mock_response.json.return_value = {"encoded_jit_config": "JIT", "runner": {"id": 1}}
         mock_post.return_value = mock_response
 
         client = GitHubClient()
 
         with caplog.at_level(logging.INFO, logger="app.clients.github_client"):
-            client.get_registration_token(
-                org_name="my-org", delivery_id="gh-org-delivery-001"
+            client.generate_jit_config(
+                "gcp-runner-a", ["gcp-x"], org_name="my-org", delivery_id="gh-org-delivery-001"
             )
 
         assert any(
             "gh-org-delivery-001" in r.message for r in caplog.records
-        ), "delivery_id not found in log for org registration token"
+        ), "delivery_id not found in log for org JIT config"

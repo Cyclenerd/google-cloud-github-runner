@@ -22,12 +22,14 @@ This tool is useful for testing instance creation and deletion logic without tri
 
 Create a runner instance:
 ```bash
-./gce.py create --token [registration-token] --url [repo-url] --template [template-name]
+./gce.py create --jit-config [encoded-jit-config] --name [runner-name] --template [template-name]
 ```
 
 Example:
 ```bash
-./gce.py create --token ghp_abc123... --url https://github.com/myorg/myrepo --template gcp-ubuntu-24-04
+JIT=$(gh api -X POST orgs/myorg/actions/runners/generate-jitconfig \
+  -f name=gcp-runner-manual01 -F runner_group_id=1 -f 'labels[]=gcp-ubuntu-24.04' --jq .encoded_jit_config)
+./gce.py create --jit-config "$JIT" --name gcp-runner-manual01 --template gcp-ubuntu-24.04
 ```
 
 Delete a runner instance:
