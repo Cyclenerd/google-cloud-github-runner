@@ -13,7 +13,7 @@ The core logic resides in a Flask web application.
 - **Webhook Handler (`app/routes/webhook.py`)**: Receives `workflow_job` events from GitHub.
 - **Webhook Service (`app/services/webhook_service.py.py`)**: Orchestrates the runner creation process.
 - **GCloud Client (`app/clients/gcloud_client.py`)**: Interacts with Google Cloud APIs to create and delete instances.
-- **GitHub Client (`app/clients/github_client.py`)**: Interacts with GitHub APIs to generate registration tokens and manage runners.
+- **GitHub Client (`app/clients/github_client.py`)**: Interacts with GitHub APIs to generate single-use JIT runner configurations and manage runners.
 
 ### 2. Google Cloud Infrastructure (`gcp/`)
 The infrastructure is managed via Terraform.
@@ -27,8 +27,8 @@ The infrastructure is managed via Terraform.
 ### Runner Creation Flow
 1. **Webhook**: GitHub sends a `workflow_job.queued` event to the Flask app.
 2. **Validation**: The app validates the webhook signature and checks if the job labels match a supported runner template.
-3. **Token Generation**: The app requests a runner registration token from GitHub.
-4. **Instance Creation**: The app creates a GCE instance using a startup script that installs the GitHub runner agent and registers it with the token.
+3. **JIT Config Generation**: The app requests a single-use JIT runner configuration from GitHub (this registers one ephemeral runner).
+4. **Instance Creation**: The app creates a GCE instance using a startup script that starts the GitHub runner agent (`run.sh --jitconfig`) with that configuration.
 
 ### Runner Cleanup Flow
 - **Ephemeral Runners**: The runners are configured to be ephemeral (run once and terminate).

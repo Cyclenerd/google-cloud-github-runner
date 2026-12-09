@@ -189,10 +189,10 @@ graph TD
     %% Access Control: Only Cloud Run can Read/Write Secrets
     flask <-->|Read & Write| Secrets
 
-    flask -->|2. Get Runner Token| gh_api
+    flask -->|2. Create JIT Config| gh_api
     flask -->|3. Create Runner Instance| vm
 
-    vm -->|4. Register & Run Job| gh_actions
+    vm -->|4. Run Job| gh_actions
 
     gh_actions -->|5. Webhook: Job Completed| flask
     flask -->|6. Delete Runner Instance| vm
@@ -203,10 +203,10 @@ graph TD
 ```
 
 1.  **Webhook: Job Queued**: GitHub sends `workflow_job.queued` to the webhook.
-2.  **Get Runner Token**: App authenticates via stored Private Key to request a registration token.
+2.  **Create JIT Runner Config**: App authenticates via stored Private Key and requests a single-use just-in-time (JIT) runner configuration from GitHub. This registers exactly one ephemeral runner. No reusable registration token is created or passed to the VM.
 3.  **Create Runner Instance (VM)**: App calls Google Compute Engine API to spawn a templated instance.
-4.  **Register & Run Job**: Instance starts and registers with GitHub and runs the job.
-5.  **Webhook: Job Completed**: Instance deregisters with GitHub and is deleted.
+4.  **Run Job**: Instance starts the runner with the JIT config, connects to GitHub and runs the job.
+5.  **Webhook: Job Completed**: GitHub removes the ephemeral runner and notifies the app.
 6.  **Delete Runner Instance (VM)**: App deletes the GCE instance upon `workflow_job.completed`.
 
 ## 🔐 Environment Variables

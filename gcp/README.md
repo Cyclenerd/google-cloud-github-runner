@@ -336,7 +336,7 @@ export GOOGLE_CLOUD_ZONE=your-region-with-zone-suffix
 #### Create Instance
 
 ```bash
-python tools/gce.py create --token [TOKEN] --url [URL] --template [TEMPLATE_NAME]
+python tools/gce.py create --jit-config [ENCODED_JIT_CONFIG] --name [RUNNER_NAME] --template [TEMPLATE_NAME]
 ```
 
 #### Delete Instance
