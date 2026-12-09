@@ -62,7 +62,7 @@ class TestIntegrationWorkflow:
 
         # Setup mocks
         mock_gh_instance = Mock()
-        mock_gh_instance.get_registration_token.return_value = "test-token"
+        mock_gh_instance.generate_jit_config.return_value = ("test-jit", 1)
         mock_github.return_value = mock_gh_instance
 
         mock_gc_instance = Mock()
@@ -91,5 +91,5 @@ class TestIntegrationWorkflow:
 
         assert response.status_code == 200
         assert response.json['status'] == 'success'
-        mock_gh_instance.get_registration_token.assert_called_once()
+        mock_gh_instance.generate_jit_config.assert_called_once()
         mock_gc_instance.create_runner_instance.assert_called_once()

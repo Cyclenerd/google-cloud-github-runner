@@ -34,9 +34,9 @@ def main():
 
     # Create command
     create_parser = subparsers.add_parser("create", help="Create a runner instance")
-    create_parser.add_argument("--token", required=True, help="Registration token")
-    create_parser.add_argument("--url", required=True, help="Repository URL")
-    create_parser.add_argument("--template", required=True, help="Instance template name")
+    create_parser.add_argument("--jit-config", required=True, help="Encoded JIT runner config (generate-jitconfig API)")
+    create_parser.add_argument("--name", required=True, help="Instance name; must match the runner name in the JIT config")
+    create_parser.add_argument("--template", required=True, help="Instance template name (runner label)")
 
     # Delete command
     delete_parser = subparsers.add_parser("delete", help="Delete a runner instance")
@@ -55,7 +55,11 @@ def main():
 
     if args.command == "create":
         try:
-            instance_name = client.create_runner_instance(args.token, args.url, args.template)
+            template = client.find_template(args.template)
+            if not template:
+                print(f"No instance template found for {args.template}")
+                sys.exit(1)
+            instance_name = client.create_runner_instance(args.jit_config, template, args.name)
             if instance_name:
                 print(f"Successfully started creation of instance: {instance_name}")
             else:

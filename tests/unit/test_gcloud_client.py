@@ -33,7 +33,6 @@ class TestGCloudClient:
 
         assert client.project_id == 'test-project'
         assert client.zone == 'us-central1-a'
-        assert client.github_runner_group == ''
         assert client.region == 'us-central1'
 
     def test_init_default_zone(self, monkeypatch, mock_compute_clients, mock_gcloud_auth):
@@ -45,16 +44,6 @@ class TestGCloudClient:
 
         assert client.zone == 'us-central1-a'
         assert client.region == 'us-central1'
-
-    def test_init_with_runner_group(self, monkeypatch, mock_compute_clients, mock_gcloud_auth):
-        """Test GCloudClient initialization with runner group."""
-        monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'test-project')
-        monkeypatch.setenv('GOOGLE_CLOUD_ZONE', 'us-central1-a')
-        monkeypatch.setenv('GITHUB_RUNNER_GROUP', 'platform-runners')
-
-        client = GCloudClient()
-
-        assert client.github_runner_group == 'platform-runners'
 
     def test_init_missing_project_id(self, mock_compute_clients, mock_gcloud_auth):
         """Test GCloudClient initialization with missing project ID."""
@@ -81,50 +70,19 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
-        instance_name = client.create_runner_instance(
-            'fake-token-12345678',
-            'https://github.com/owner/repo',
-            'gcp-ubuntu-24.04'
-        )
+        template = client.find_template('gcp-ubuntu-24.04')
+        name = client.new_instance_name(template)
+        instance_name = client.create_runner_instance('fake-jit-config', template, name)
 
+        assert instance_name == name
         assert instance_name.startswith('gcp-runner-')
+        assert not instance_name.startswith('gcp-runner-dependabot-')
         mock_instance_client.insert.assert_called_once()
 
         startup_script = mock_compute.Items.call_args_list[0].kwargs['value']
-        assert startup_script.startswith('cd /actions-runner && ')
-        assert 'sudo -u runner ./config.sh' in startup_script
-        assert 'sudo -u runner ./run.sh' in startup_script
-        assert '--runnergroup' not in startup_script
-
-    @patch('app.clients.gcloud_client.compute_v1')
-    def test_create_runner_instance_with_runner_group(self, mock_compute, monkeypatch, mock_env_vars):
-        """Test creating a runner instance with runner group."""
-        monkeypatch.setenv('GITHUB_RUNNER_GROUP', 'platform-runners')
-
-        mock_instance_client = MagicMock()
-        mock_operation = MagicMock()
-        mock_operation.name = 'operation-123'
-        mock_instance_client.insert.return_value = mock_operation
-        mock_compute.InstancesClient.return_value = mock_instance_client
-
-        mock_templates_client = MagicMock()
-        mock_template = MagicMock()
-        mock_template.name = 'gcp-ubuntu-24-04-12345678901234'
-        mock_template.self_link = ('https://www.googleapis.com/compute/v1/projects/test-project/regions/us-central1/'
-                                   'instanceTemplates/gcp-ubuntu-24-04-12345678901234')
-        mock_templates_client.list.return_value = [mock_template]
-        mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
-
-        client = GCloudClient()
-        client.create_runner_instance(
-            'fake-token-12345678',
-            'https://github.com/owner/repo',
-            'gcp-ubuntu-24.04'
-        )
-
-        startup_script = mock_compute.Items.call_args_list[0].kwargs['value']
-        assert startup_script.startswith('cd /actions-runner && ')
-        assert '--runnergroup platform-runners' in startup_script
+        assert startup_script == 'cd /actions-runner && sudo -u runner ./run.sh --jitconfig fake-jit-config'
+        assert 'config.sh' not in startup_script
+        assert '--token' not in startup_script
 
     @patch('app.clients.gcloud_client.compute_v1')
     def test_create_runner_instance_error(self, mock_compute, mock_env_vars):
@@ -143,13 +101,16 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
+        template = client.find_template('gcp-ubuntu-24.04')
 
         with pytest.raises(Exception, match="API Error"):
-            client.create_runner_instance(
-                'fake-token',
-                'https://github.com/owner/repo',
-                'gcp-ubuntu-24.04'
-            )
+            client.create_runner_instance('fake-jit-config', template, 'gcp-runner-abc')
+
+    def test_new_instance_name_dependabot(self, mock_compute_clients, mock_env_vars):
+        """Dependabot templates get a distinct runner name prefix."""
+        template = MagicMock()
+        template.name = 'dependabot-12345678901234'
+        assert GCloudClient.new_instance_name(template).startswith('gcp-runner-dependabot-')
 
     @patch('app.clients.gcloud_client.compute_v1')
     def test_delete_runner_instance(self, mock_compute, mock_env_vars):
@@ -194,7 +155,7 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
-        result = client._get_template_name('gcp-target-template')
+        result = client.find_template('gcp-target-template')
 
         assert result.name == 'gcp-target-template-123456789012345'
 
@@ -209,7 +170,7 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
-        result = client._get_template_name('non-existent')
+        result = client.find_template('non-existent')
 
         assert result is None
 
@@ -221,29 +182,9 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
-        result = client._get_template_name('any-template')
+        result = client.find_template('any-template')
 
         assert result is None
-
-    @patch('app.clients.gcloud_client.compute_v1')
-    def test_create_runner_instance_no_template(self, mock_compute, mock_env_vars):
-        """Test creating runner instance when no template is found."""
-        mock_templates_client = MagicMock()
-        mock_templates_client.list.return_value = []
-        mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
-
-        mock_instance_client = MagicMock()
-        mock_compute.InstancesClient.return_value = mock_instance_client
-
-        client = GCloudClient()
-        result = client.create_runner_instance(
-            'fake-token',
-            'https://github.com/owner/repo',
-            'non-existent-template'
-        )
-
-        assert result is None
-        mock_instance_client.insert.assert_not_called()
 
 
 class TestGCloudClientDeliveryIdLogging:
@@ -274,9 +215,9 @@ class TestGCloudClientDeliveryIdLogging:
 
         with caplog.at_level(logging.INFO, logger="app.clients.gcloud_client"):
             client.create_runner_instance(
-                "fake-token",
-                "https://github.com/owner/repo",
-                "gcp-ubuntu-24.04",
+                "fake-jit-config",
+                client.find_template("gcp-ubuntu-24.04"),
+                "gcp-runner-abc",
                 delivery_id="gce-create-delivery-001",
             )
 
@@ -285,7 +226,7 @@ class TestGCloudClientDeliveryIdLogging:
         ]
         assert (
             len(delivery_logs) >= 2
-        ), "Expected delivery_id in at least 2 log lines (template match + creating + operation)"
+        ), "Expected delivery_id in at least 2 log lines (creating + operation)"
 
     @patch("app.clients.gcloud_client.compute_v1")
     def test_delete_runner_instance_logs_delivery_id(
@@ -313,32 +254,6 @@ class TestGCloudClientDeliveryIdLogging:
         ), "Expected delivery_id in at least 2 log lines (deleting + operation)"
 
     @patch("app.clients.gcloud_client.compute_v1")
-    def test_create_runner_instance_no_template_logs_delivery_id(
-        self, mock_compute, mock_env_vars, caplog
-    ):
-        """Test that delivery_id is logged when no matching template found."""
-        mock_templates_client = MagicMock()
-        mock_templates_client.list.return_value = []
-        mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
-
-        mock_instance_client = MagicMock()
-        mock_compute.InstancesClient.return_value = mock_instance_client
-
-        client = GCloudClient()
-
-        with caplog.at_level(logging.WARNING, logger="app.clients.gcloud_client"):
-            client.create_runner_instance(
-                "fake-token",
-                "https://github.com/owner/repo",
-                "non-existent",
-                delivery_id="gce-notemplate-delivery-001",
-            )
-
-        assert any(
-            "gce-notemplate-delivery-001" in r.message for r in caplog.records
-        ), "delivery_id not found in warning log for missing template"
-
-    @patch("app.clients.gcloud_client.compute_v1")
     def test_create_runner_instance_error_logs_delivery_id(
         self, mock_compute, mock_env_vars, caplog
     ):
@@ -362,9 +277,9 @@ class TestGCloudClientDeliveryIdLogging:
         with caplog.at_level(logging.ERROR, logger="app.clients.gcloud_client"):
             with pytest.raises(Exception, match="API Error"):
                 client.create_runner_instance(
-                    "fake-token",
-                    "https://github.com/owner/repo",
-                    "gcp-ubuntu-24.04",
+                    "fake-jit-config",
+                    client.find_template("gcp-ubuntu-24.04"),
+                    "gcp-runner-abc",
                     delivery_id="gce-error-delivery-001",
                 )
 

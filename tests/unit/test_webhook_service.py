@@ -10,7 +10,7 @@ class TestWebhookService:
     def test_handle_queued_job_with_matching_label(self, mock_gh_client_class, mock_gc_client_class):
         """Test handling queued job with matching label."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.return_value = "fake-token"
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -33,15 +33,18 @@ class TestWebhookService:
         result = service.handle_workflow_job(payload, delivery_id="delivery-001")
 
         assert result == {"action": "created", "runner_name": "gcp-runner-abc123"}
-        mock_gh_client.get_registration_token.assert_called_once_with(
-            repo_name='owner/repo', delivery_id="delivery-001"
+        mock_gc_client.find_template.assert_called_once_with('gcp-ubuntu-24.04')
+        instance_name = mock_gc_client.new_instance_name.return_value
+        mock_gh_client.generate_jit_config.assert_called_once_with(
+            instance_name, ['gcp-ubuntu-24.04'], delivery_id="delivery-001", repo_name='owner/repo'
         )
         mock_gc_client.create_runner_instance.assert_called_once_with(
-            'fake-token',
-            'https://github.com/owner/repo',
-            'gcp-ubuntu-24.04',
+            'fake-jit',
+            mock_gc_client.find_template.return_value,
+            instance_name,
             'owner/repo',
             delivery_id="delivery-001",
+            runner_label='gcp-ubuntu-24.04',
         )
 
     @patch('app.services.webhook_service.GCloudClient')
@@ -49,7 +52,7 @@ class TestWebhookService:
     def test_handle_queued_job_for_org(self, mock_gh_client_class, mock_gc_client_class):
         """Test handling queued job for organization."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.return_value = "org-token"
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -75,8 +78,11 @@ class TestWebhookService:
         result = service.handle_workflow_job(payload, delivery_id="delivery-org-001")
 
         assert result == {"action": "created", "runner_name": "gcp-runner-org456"}
-        mock_gh_client.get_registration_token.assert_called_once_with(
-            org_name='my-org', delivery_id="delivery-org-001"
+        mock_gh_client.generate_jit_config.assert_called_once_with(
+            mock_gc_client.new_instance_name.return_value,
+            ['gcp-ubuntu-24.04'],
+            delivery_id="delivery-org-001",
+            org_name='my-org',
         )
 
     @patch('app.services.webhook_service.GCloudClient')
@@ -107,7 +113,7 @@ class TestWebhookService:
         )
 
         assert result == {"action": "ignored", "runner_name": None}
-        mock_gh_client.get_registration_token.assert_not_called()
+        mock_gh_client.generate_jit_config.assert_not_called()
         mock_gc_client.create_runner_instance.assert_not_called()
 
     @patch('app.services.webhook_service.GCloudClient')
@@ -167,7 +173,7 @@ class TestWebhookService:
     def test_handle_queued_job_raises_exception(self, mock_gh_client_class, mock_gc_client_class):
         """Test error handling when spawning runner fails."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.side_effect = Exception("API Error")
+        mock_gh_client.generate_jit_config.side_effect = Exception("API Error")
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -211,8 +217,57 @@ class TestWebhookService:
         result = service.handle_workflow_job(payload, delivery_id="delivery-norepo-001")
 
         assert result == {"action": "created", "runner_name": None}
-        mock_gh_client.get_registration_token.assert_not_called()
+        mock_gh_client.generate_jit_config.assert_not_called()
         mock_gc_client.create_runner_instance.assert_not_called()
+
+    @patch('app.services.webhook_service.GCloudClient')
+    @patch('app.services.webhook_service.GitHubClient')
+    def test_handle_queued_job_no_template(self, mock_gh_client_class, mock_gc_client_class):
+        """No matching template: no runner is registered with GitHub."""
+        mock_gh_client = Mock()
+        mock_gh_client_class.return_value = mock_gh_client
+        mock_gc_client = Mock()
+        mock_gc_client.find_template.return_value = None
+        mock_gc_client_class.return_value = mock_gc_client
+
+        service = WebhookService()
+        payload = {
+            'action': 'queued',
+            'workflow_job': {'labels': ['gcp-unknown']},
+            'repository': {'html_url': 'https://github.com/owner/repo', 'full_name': 'owner/repo'}
+        }
+
+        result = service.handle_workflow_job(payload, delivery_id="delivery-notemplate-001")
+
+        assert result == {"action": "created", "runner_name": None}
+        mock_gh_client.generate_jit_config.assert_not_called()
+        mock_gc_client.create_runner_instance.assert_not_called()
+
+    @patch('app.services.webhook_service.GCloudClient')
+    @patch('app.services.webhook_service.GitHubClient')
+    def test_handle_queued_job_vm_failure_deletes_runner(self, mock_gh_client_class, mock_gc_client_class):
+        """If the VM can't be created, the JIT runner registration is removed."""
+        mock_gh_client = Mock()
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
+        mock_gh_client_class.return_value = mock_gh_client
+        mock_gc_client = Mock()
+        mock_gc_client.create_runner_instance.side_effect = Exception("GCE Error")
+        mock_gc_client_class.return_value = mock_gc_client
+
+        service = WebhookService()
+        payload = {
+            'action': 'queued',
+            'workflow_job': {'labels': ['gcp-ubuntu-24.04']},
+            'organization': {'login': 'my-org'},
+            'repository': {'html_url': 'https://github.com/my-org/repo', 'full_name': 'my-org/repo'}
+        }
+
+        with pytest.raises(Exception, match="GCE Error"):
+            service.handle_workflow_job(payload, delivery_id="delivery-vmfail-001")
+
+        mock_gh_client.delete_runner.assert_called_once_with(
+            7, delivery_id="delivery-vmfail-001", org_name='my-org'
+        )
 
     @patch('app.services.webhook_service.GCloudClient')
     @patch('app.services.webhook_service.GitHubClient')
@@ -253,7 +308,7 @@ class TestWebhookServiceDeliveryIdLogging:
     ):
         """Test that delivery_id appears in logs when processing a queued job."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.return_value = "fake-token"
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -344,7 +399,7 @@ class TestWebhookServiceDeliveryIdLogging:
     ):
         """Test that delivery_id appears in error log when spawning fails."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.side_effect = Exception("API Error")
+        mock_gh_client.generate_jit_config.side_effect = Exception("API Error")
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client_class.return_value = Mock()
@@ -375,7 +430,7 @@ class TestWebhookServiceDeliveryIdLogging:
     ):
         """Test that delivery_id is forwarded to gcloud client on create and delete."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.return_value = "fake-token"
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -395,11 +450,12 @@ class TestWebhookServiceDeliveryIdLogging:
         }
         service.handle_workflow_job(payload, delivery_id="fwd-create-001")
         mock_gc_client.create_runner_instance.assert_called_once_with(
-            "fake-token",
-            "https://github.com/owner/repo",
-            "gcp-ubuntu-24.04",
+            "fake-jit",
+            mock_gc_client.find_template.return_value,
+            mock_gc_client.new_instance_name.return_value,
             "owner/repo",
             delivery_id="fwd-create-001",
+            runner_label="gcp-ubuntu-24.04",
         )
 
     @patch("app.services.webhook_service.GCloudClient")
@@ -409,7 +465,7 @@ class TestWebhookServiceDeliveryIdLogging:
     ):
         """Test that delivery_id is forwarded to github client on token request."""
         mock_gh_client = Mock()
-        mock_gh_client.get_registration_token.return_value = "fake-token"
+        mock_gh_client.generate_jit_config.return_value = ("fake-jit", 7)
         mock_gh_client_class.return_value = mock_gh_client
 
         mock_gc_client = Mock()
@@ -427,6 +483,9 @@ class TestWebhookServiceDeliveryIdLogging:
             },
         }
         service.handle_workflow_job(payload, delivery_id="fwd-gh-001")
-        mock_gh_client.get_registration_token.assert_called_once_with(
-            repo_name="owner/repo", delivery_id="fwd-gh-001"
+        mock_gh_client.generate_jit_config.assert_called_once_with(
+            mock_gc_client.new_instance_name.return_value,
+            ["gcp-ubuntu-24.04"],
+            delivery_id="fwd-gh-001",
+            repo_name="owner/repo",
         )
