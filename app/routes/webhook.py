@@ -2,6 +2,8 @@
 Routes for handling GitHub webhooks.
 """
 import logging
+import os
+import secrets
 from flask import Blueprint, request, jsonify
 from app.services import WebhookService
 from app.utils.security import verify_github_signature
@@ -65,6 +67,23 @@ def webhook():
             delivery_id,
         )
         return jsonify({'status': 'ignored'}), 200
+
+
+@webhook_bp.route('/reconcile', methods=['POST'])
+def reconcile():
+    """Cloud Scheduler target: re-create runner VMs for queued jobs without one."""
+    provided = request.headers.get('X-Reconcile-Token', '')
+    expected = os.environ.get('RECONCILE_TOKEN', '')
+    if not expected or not secrets.compare_digest(provided, expected):
+        return jsonify({'status': 'forbidden'}), 403
+    try:
+        service = WebhookService()
+        created = service.reconcile_queued_jobs()
+        logger.info("Reconcile created %d runner(s): %s", len(created), created)
+        return jsonify({'status': 'ok', 'created': created}), 200
+    except Exception as e:
+        logger.error("Reconcile failed: %s", e)
+        return jsonify({'status': 'error'}), 500
 
 
 def handle_workflow_job_event(payload, delivery_id=None):

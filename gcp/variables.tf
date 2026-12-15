@@ -67,6 +67,14 @@ variable "github_runner_group" {
   nullable    = false
 }
 
+variable "reconcile_token" {
+  description = "Shared secret for the /reconcile endpoint (X-Reconcile-Token header, set by Cloud Scheduler)"
+  type        = string
+  default     = ""
+  nullable    = false
+  sensitive   = true
+}
+
 variable "github_runners_internal_cidr" {
   description = "The Internal IP Range used for the GitHub Actions Runners"
   type        = string
