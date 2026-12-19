@@ -252,3 +252,27 @@ class TestGitHubClientDeliveryIdLogging:
         assert any(
             "gh-org-delivery-001" in r.message for r in caplog.records
         ), "delivery_id not found in log for org JIT config"
+
+
+class TestGitHubClientTokenCaching:
+    """Tests for installation access token TTL caching."""
+
+    @patch("app.clients.github_client.requests.post")
+    @patch.object(GitHubClient, "_generate_jwt", return_value="fake-jwt")
+    def test_installation_token_cached_until_refresh_margin(
+        self, mock_jwt, mock_post, mock_env_vars
+    ):
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "token": "ghs_cached_token",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        mock_post.return_value = mock_resp
+
+        client1 = GitHubClient()
+        client2 = GitHubClient()
+
+        assert client1.get_installation_access_token() == "ghs_cached_token"
+        assert client2.get_installation_access_token() == "ghs_cached_token"
+        assert mock_post.call_count == 1
+        assert mock_jwt.call_count == 1

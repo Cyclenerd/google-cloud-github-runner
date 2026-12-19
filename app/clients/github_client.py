@@ -1,20 +1,36 @@
 """
 GitHub Client for authenticating and interacting with the GitHub API.
 """
+from datetime import datetime
+import logging
 import os
+import threading
 import time
+
 import jwt
 import requests
-import logging
 
 REQUEST_TIMEOUT = 30  # seconds
 DEFAULT_RUNNER_GROUP_ID = 1  # GitHub's built-in "Default" runner group
+TOKEN_REFRESH_MARGIN = 300  # refresh 5 minutes before expiry
+DEFAULT_TOKEN_TTL = 3300  # 55 minutes when expires_at is absent
 
 logger = logging.getLogger(__name__)
 
 
+def _parse_iso_timestamp(value):
+    """Parse an ISO-8601 UTC timestamp string into a Unix epoch float."""
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
 class GitHubClient:
     """Client for authenticated interactions with the GitHub API as a GitHub App."""
+
+    _token_cache = {}
+    _runner_group_cache = {}
+    _cache_lock = threading.Lock()
 
     def __init__(self):
         """Initialize GitHubClient with environment configuration."""
@@ -29,6 +45,13 @@ class GitHubClient:
         if not all([self.app_id, self.installation_id]) or not (self.private_key_path or self.private_key):
             logger.warning("GitHub App configuration missing.")
 
+    @classmethod
+    def clear_caches(cls):
+        """Clear cached installation tokens and runner group IDs (for tests)."""
+        with cls._cache_lock:
+            cls._token_cache.clear()
+            cls._runner_group_cache.clear()
+
     def _get_private_key(self):
         """
         Retrieve the GitHub App private key.
@@ -39,7 +62,7 @@ class GitHubClient:
         Raises:
             ValueError: If no private key source is configured.
         """
-        # Retrun environment variable
+        # Return environment variable
         if self.private_key:
             return self.private_key
         # Return file content
@@ -67,7 +90,14 @@ class GitHubClient:
             raise
 
     def get_installation_access_token(self):
-        """Obtains an installation access token."""
+        """Obtains a cached installation access token, refreshing before expiry."""
+        cache_key = (str(self.app_id), str(self.installation_id))
+        now = time.time()
+        with self._cache_lock:
+            cached = self._token_cache.get(cache_key)
+            if cached and cached[0] > now + TOKEN_REFRESH_MARGIN:
+                return cached[1]
+
         # https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app
         jwt_token = self._generate_jwt()
         headers = {
@@ -79,8 +109,13 @@ class GitHubClient:
 
         response = requests.post(url, headers=headers, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
-        # The installation access token will expire after 1 hour.
-        return response.json()['token']
+        data = response.json()
+        token = data['token']
+        expires_at = _parse_iso_timestamp(data.get('expires_at')) or (now + DEFAULT_TOKEN_TTL)
+
+        with self._cache_lock:
+            self._token_cache[cache_key] = (expires_at, token)
+        return token
 
     def _api_headers(self):
         """Return headers authenticated with an installation access token."""
@@ -106,9 +141,14 @@ class GitHubClient:
         if not org_name:
             logger.warning("Runner groups only exist for organizations; using the default group.")
             return DEFAULT_RUNNER_GROUP_ID
-        cache_key = (org_name, self.runner_group)
+        cache_key = (str(self.app_id), org_name, self.runner_group)
         if cache_key in self._runner_group_ids:
             return self._runner_group_ids[cache_key]
+        with self._cache_lock:
+            if cache_key in self._runner_group_cache:
+                group_id = self._runner_group_cache[cache_key]
+                self._runner_group_ids[cache_key] = group_id
+                return group_id
 
         # https://docs.github.com/en/rest/actions/self-hosted-runner-groups#list-self-hosted-runner-groups-for-an-organization
         url = f"https://api.github.com/orgs/{org_name}/actions/runner-groups"
@@ -121,8 +161,11 @@ class GitHubClient:
             groups = response.json().get('runner_groups', [])
             for group in groups:
                 if group.get('name') == self.runner_group:
-                    self._runner_group_ids[cache_key] = group['id']
-                    return group['id']
+                    group_id = group['id']
+                    self._runner_group_ids[cache_key] = group_id
+                    with self._cache_lock:
+                        self._runner_group_cache[cache_key] = group_id
+                    return group_id
             if len(groups) < 100:
                 break
             page += 1

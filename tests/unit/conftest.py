@@ -5,8 +5,16 @@ from app import create_app
 
 @pytest.fixture(autouse=True)
 def setup_test_env(monkeypatch):
-    """Set up test environment variables."""
+    """Set up test environment variables and clear shared API caches."""
+    from app.clients.gcloud_client import GCloudClient
+    from app.clients.github_client import GitHubClient
+
     monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'test-project')
+    GCloudClient.clear_caches()
+    GitHubClient.clear_caches()
+    yield
+    GCloudClient.clear_caches()
+    GitHubClient.clear_caches()
 
 
 @pytest.fixture

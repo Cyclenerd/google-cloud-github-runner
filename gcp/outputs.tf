@@ -28,9 +28,11 @@ resource "local_file" "cloudbuild-github-runners-manager-script" {
 # Trigger the build of the manager container image when relevant files change
 resource "null_resource" "build-github-runners-manager-container" {
   triggers = {
-    script_hash     = sha256(local_file.cloudbuild-github-runners-manager-script.content)
-    config_hash     = sha256(local_file.cloudbuild-github-runners-manager-config.content)
-    dockerfile_hash = sha256(file("${path.module}/../Dockerfile"))
+    script_hash       = sha256(local_file.cloudbuild-github-runners-manager-script.content)
+    config_hash       = sha256(local_file.cloudbuild-github-runners-manager-config.content)
+    dockerfile_hash   = sha256(file("${path.module}/../Dockerfile"))
+    requirements_hash = sha256(file("${path.module}/../requirements.txt"))
+    app_hash          = sha256(join("", [for f in sort(fileset("${path.module}/../app", "**")) : filesha256("${path.module}/../app/${f}")]))
   }
 
   provisioner "local-exec" {
