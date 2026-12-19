@@ -26,7 +26,8 @@ module "cloud_run_github_runners_manager" {
           cpu    = "1000m"
           memory = "512Mi"
         }
-        startup_cpu_boost = false # We do not scale to zero.
+        cpu_idle          = true
+        startup_cpu_boost = true
       }
       env = {
         GOOGLE_CLOUD_PROJECT = var.project_id

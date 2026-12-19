@@ -79,19 +79,17 @@ variable "github_runners_internal_cidr" {
   }
 }
 
-# Minimum number of Cloud Run instances for the GitHub Actions Runners manager application
-# Unfortunately, the Cloud Run cold start time is slow and often exceeds 30 seconds.
-# GitHub expects a response to webhook requests in under 10 seconds!
-# https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks#respond-within-10-seconds
-# Therefore, we always have to have one instance running and cannot scale to 0.
+# Minimum number of Cloud Run instances for the GitHub Actions Runners manager application.
+# With the lightweight Compute Engine REST client and startup CPU boost, cold starts complete
+# well within GitHub's 10-second webhook timeout, allowing scale-to-zero and request-based billing.
 variable "github_runners_manager_min_instance_count" {
-  description = "GitHub Actions Runners manager app min. instance count (a minimum of one Cloud Run instance is required to avoid GitHub webhook timeout!)"
+  description = "GitHub Actions Runners manager app min. instance count (0 scales to zero)"
   type        = number
-  default     = 1
+  default     = 0
 
   validation {
-    condition     = var.github_runners_manager_min_instance_count >= 1
-    error_message = "Minimum instance count must be larger than or equal 1 to avoid GitHub webhook timeout!"
+    condition     = var.github_runners_manager_min_instance_count >= 0
+    error_message = "Minimum instance count must be larger than or equal to 0."
   }
 }
 
