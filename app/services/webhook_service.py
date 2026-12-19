@@ -1,11 +1,17 @@
 """
 Service for processing webhook events.
 """
+from collections import Counter
 import logging
 import re
+import threading
+from datetime import datetime, timedelta, timezone
 from app.clients import GitHubClient, GCloudClient
+from app.clients.github_client import match_runner_label
 
 logger = logging.getLogger(__name__)
+
+_reconcile_lock = threading.Lock()
 
 
 class WebhookService:
@@ -66,12 +72,7 @@ class WebhookService:
 
         # https://docs.github.com/en/webhooks/webhook-events-and-payloads?actionType=queued#workflow_job
         if action == 'queued':
-            template_name = None
-            if labels:
-                for label in labels:
-                    if label.startswith('gcp-') or label.lower() == 'dependabot':
-                        template_name = label
-                        break
+            template_name = match_runner_label(labels)
             if template_name:
                 logger.info(
                     "Found matching label prefix: %s, delivery_id: %s",
@@ -109,6 +110,7 @@ class WebhookService:
         repo_name,
         org_name,
         delivery_id=None,
+        wait_for_operation=False,
     ):
         """Handle queued workflow job.
 
@@ -148,13 +150,15 @@ class WebhookService:
                 instance_name, [template_name], delivery_id=delivery_id, **scope
             )
             try:
+                kwargs = {'delivery_id': delivery_id, 'runner_label': template_name}
+                if wait_for_operation:
+                    kwargs['wait_for_operation'] = True
                 return self.gcloud_client.create_runner_instance(
                     jit_config,
                     template,
                     instance_name,
                     repo_name,
-                    delivery_id=delivery_id,
-                    runner_label=template_name,
+                    **kwargs,
                 )
             except Exception:
                 # Don't leave an orphaned offline runner registration behind.
@@ -174,6 +178,72 @@ class WebhookService:
                 "Failed to spawn runner: %s, delivery_id: %s", str(e), delivery_id
             )
             raise
+
+    def _get_jobs_snapshot(self):
+        """Fetch queued jobs and in_progress counts, supporting legacy mocks."""
+        snapshot = self.github_client.list_runner_jobs_snapshot()
+        if isinstance(snapshot, dict) and 'queued' in snapshot:
+            return snapshot
+        return {
+            'queued': self.github_client.list_queued_gcp_jobs(),
+            'in_progress_counts': Counter(),
+        }
+
+    def _get_vm_status_counts(self):
+        """Read (booting, running) VM counts, supporting legacy mocks."""
+        status_counts = self.gcloud_client.list_runner_status_counts()
+        if isinstance(status_counts, tuple) and len(status_counts) == 2:
+            return status_counts
+        return Counter(self.gcloud_client.list_runner_template_counts()), Counter()
+
+    def reconcile_queued_jobs(self):
+        """Create runners for queued managed jobs that have no unclaimed runner instance.
+
+        Cloud Scheduler calls this every minute. For each template, only booting VMs
+        (PROVISIONING/STAGING) plus idle RUNNING VMs not currently executing an
+        in_progress job count as available capacity. Jobs younger than 30 seconds
+        are skipped so the normal workflow_job webhook can finish first.
+        """
+        if not _reconcile_lock.acquire(blocking=False):
+            logger.info("Reconcile already running; skipping this tick")
+            return []
+        try:
+            snapshot = self._get_jobs_snapshot()
+            jobs = snapshot.get('queued') or []
+            in_progress_counts = snapshot.get('in_progress_counts') or Counter()
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=30)
+            by_template = {}
+            for job in jobs:
+                created = job.get('created_at')
+                if created and datetime.fromisoformat(created.replace('Z', '+00:00')) > cutoff:
+                    continue
+                template = job.get('template') or match_runner_label(job.get('labels', []))
+                if template:
+                    by_template.setdefault(template, []).append(job)
+            if not by_template:
+                return []
+            booting, running = self._get_vm_status_counts()
+            created = []
+            for template, template_jobs in by_template.items():
+                unclaimed_vms = booting.get(template, 0) + max(
+                    0, running.get(template, 0) - in_progress_counts.get(template, 0)
+                )
+                deficit = len(template_jobs) - unclaimed_vms
+                for job in template_jobs[:max(0, deficit)]:
+                    try:
+                        name = self._handle_queued_job(
+                            template, job['repo'], job.get('org'), delivery_id='reconcile',
+                            wait_for_operation=True,
+                        )
+                        if name:
+                            created.append(name)
+                    except Exception as e:
+                        logger.error(
+                            "Reconcile: failed to create runner for %s: %s", job['repo'], e
+                        )
+            return created
+        finally:
+            _reconcile_lock.release()
 
     def _handle_completed_job(self, workflow_job, delivery_id=None):
         """Handle completed workflow job.

@@ -489,3 +489,89 @@ class TestWebhookServiceDeliveryIdLogging:
             delivery_id="fwd-gh-001",
             repo_name="owner/repo",
         )
+
+
+class TestReconcileQueuedJobs:
+    @patch("app.services.webhook_service.GCloudClient")
+    @patch("app.services.webhook_service.GitHubClient")
+    def test_reconcile_creates_only_the_deficit_and_skips_fresh_jobs(
+        self, mock_gh_client_class, mock_gc_client_class
+    ):
+        """Only queued jobs older than 30s count, and only the missing runners are created."""
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc).isoformat()
+        mock_gh_client = Mock()
+        mock_gh_client.list_queued_gcp_jobs.return_value = [
+            {"repo": "owner/repo", "org": None, "job_id": 101,
+             "labels": ["gcp-std"], "created_at": "2020-01-01T00:00:00Z"},
+            {"repo": "owner/repo", "org": None, "job_id": 102,
+             "labels": ["gcp-std"], "created_at": "2020-01-01T00:00:00Z"},
+            {"repo": "owner/repo", "org": None, "job_id": 103,
+             "labels": ["gcp-std"], "created_at": now},
+        ]
+        mock_gh_client_class.return_value = mock_gh_client
+
+        mock_gc_client = Mock()
+        mock_gc_client.list_runner_template_counts.return_value = {"gcp-std": 1}
+        mock_gc_client_class.return_value = mock_gc_client
+
+        service = WebhookService()
+        service._handle_queued_job = Mock(return_value="gcp-runner-new")
+
+        created = service.reconcile_queued_jobs()
+
+        assert created == ["gcp-runner-new"]
+        service._handle_queued_job.assert_called_once_with(
+            "gcp-std", "owner/repo", None, delivery_id="reconcile", wait_for_operation=True
+        )
+
+    @patch("app.services.webhook_service.GCloudClient")
+    @patch("app.services.webhook_service.GitHubClient")
+    def test_reconcile_does_not_count_busy_running_vms_against_queued_deficit(
+        self, mock_gh_client_class, mock_gc_client_class
+    ):
+        """A RUNNING VM executing an in_progress job must not mask a queued job deficit."""
+        from collections import Counter
+
+        mock_gh_client = Mock()
+        mock_gh_client.list_runner_jobs_snapshot.return_value = {
+            "queued": [
+                {
+                    "repo": "owner/repo",
+                    "org": None,
+                    "job_id": 201,
+                    "labels": ["gcp-std"],
+                    "template": "gcp-std",
+                    "created_at": "2020-01-01T00:00:00Z",
+                }
+            ],
+            "in_progress_counts": Counter({"gcp-std": 1}),
+        }
+        mock_gh_client_class.return_value = mock_gh_client
+
+        mock_gc_client = Mock()
+        # 1 RUNNING VM is busy with the 1 in_progress job; 0 booting VMs -> deficit is 1.
+        mock_gc_client.list_runner_status_counts.return_value = (
+            Counter(),
+            Counter({"gcp-std": 1}),
+        )
+        mock_gc_client_class.return_value = mock_gc_client
+
+        service = WebhookService()
+        service._handle_queued_job = Mock(return_value="gcp-runner-replacement")
+
+        created = service.reconcile_queued_jobs()
+        assert created == ["gcp-runner-replacement"]
+        service._handle_queued_job.assert_called_once_with(
+            "gcp-std", "owner/repo", None, delivery_id="reconcile", wait_for_operation=True
+        )
+
+        # If a booting VM already exists (or RUNNING VM is idle with in_progress=0), deficit is 0.
+        service._handle_queued_job.reset_mock()
+        mock_gc_client.list_runner_status_counts.return_value = (
+            Counter({"gcp-std": 1}),
+            Counter({"gcp-std": 1}),
+        )
+        assert service.reconcile_queued_jobs() == []
+        service._handle_queued_job.assert_not_called()

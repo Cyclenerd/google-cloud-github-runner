@@ -3,6 +3,7 @@ Google Cloud Client for managing GCE instances.
 """
 import logging
 import os
+from collections import Counter
 import re
 import uuid
 import shlex
@@ -72,6 +73,7 @@ class GCloudClient:
         instance_label=None,
         delivery_id=None,
         runner_label=None,
+        wait_for_operation=False,
     ):
         """
         Create a new GCE instance for a GitHub Actions runner.
@@ -137,12 +139,33 @@ class GCloudClient:
                 operation.name,
                 delivery_id,
             )
+            if wait_for_operation:
+                operation.result(timeout=30)
             return instance_name
         except Exception as e:
             logger.error(
                 "Failed to create instance: %s, delivery_id: %s", e, delivery_id
             )
             raise
+
+    def list_runner_status_counts(self):
+        """Return (booting, running) Counter maps keyed by gha-runner label."""
+        booting = Counter()
+        running = Counter()
+        for instance in self.instance_client.list(project=self.project_id, zone=self.zone):
+            template = (instance.labels or {}).get("gha-runner")
+            if not template:
+                continue
+            if instance.status in ("PROVISIONING", "STAGING"):
+                booting[template] += 1
+            elif instance.status == "RUNNING":
+                running[template] += 1
+        return booting, running
+
+    def list_runner_template_counts(self):
+        """Count active runner instances by their gha-runner label (template name)."""
+        booting, running = self.list_runner_status_counts()
+        return booting + running
 
     def delete_runner_instance(self, instance_name, delivery_id=None):
         """

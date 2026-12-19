@@ -252,3 +252,49 @@ class TestGitHubClientDeliveryIdLogging:
         assert any(
             "gh-org-delivery-001" in r.message for r in caplog.records
         ), "delivery_id not found in log for org JIT config"
+
+
+class TestGitHubClientReconcileSnapshot:
+    @patch("app.clients.github_client.requests.get")
+    @patch.object(GitHubClient, "list_installation_repositories")
+    @patch.object(GitHubClient, "get_installation_access_token", return_value="INSTALL_TOKEN")
+    def test_snapshot_collects_queued_and_in_progress_counts(
+        self, _mock_token, mock_repos, mock_get, mock_env_vars
+    ):
+        mock_repos.return_value = [{"name": "owner/repo", "org": None}]
+        runs_queued = MagicMock()
+        runs_queued.json.return_value = {"workflow_runs": [{"id": 10}]}
+        runs_in_progress = MagicMock()
+        runs_in_progress.json.return_value = {"workflow_runs": [{"id": 10}]}
+        jobs_resp = MagicMock()
+        jobs_resp.json.return_value = {
+            "jobs": [
+                {"id": 1, "status": "queued", "labels": ["Dependabot"], "created_at": "2020-01-01T00:00:00Z"},
+                {"id": 2, "status": "queued", "labels": ["gcp-std"], "created_at": "2020-01-01T00:00:00Z"},
+                {"id": 3, "status": "in_progress", "labels": ["gcp-std"], "created_at": "2020-01-01T00:00:00Z"},
+            ]
+        }
+        mock_get.side_effect = [runs_queued, jobs_resp, runs_in_progress]
+
+        snapshot = GitHubClient().list_runner_jobs_snapshot()
+        assert [j["template"] for j in snapshot["queued"]] == ["dependabot", "gcp-std"]
+        assert snapshot["in_progress_counts"]["gcp-std"] == 1
+
+    @patch("app.clients.github_client.requests.get")
+    @patch.object(GitHubClient, "list_installation_repositories")
+    @patch.object(GitHubClient, "get_installation_access_token", return_value="INSTALL_TOKEN")
+    def test_snapshot_propagates_rate_limit_error(
+        self, _mock_token, mock_repos, mock_get, mock_env_vars
+    ):
+        import requests as req_lib
+
+        mock_repos.return_value = [{"name": "owner/repo", "org": None}]
+        err_resp = MagicMock()
+        err_resp.status_code = 429
+        http_err = req_lib.HTTPError("rate limited", response=err_resp)
+        bad_resp = MagicMock()
+        bad_resp.raise_for_status.side_effect = http_err
+        mock_get.return_value = bad_resp
+
+        with pytest.raises(req_lib.HTTPError):
+            GitHubClient().list_runner_jobs_snapshot()
