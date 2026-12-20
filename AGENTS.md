@@ -28,6 +28,7 @@ Guidance for AI coding agents working in `google-cloud-github-runner` — a self
 4. **`workflow_job.completed`**: `WebhookService` deletes the GCE instance by `workflow_job.runner_name` only when it starts with `gcp-runner-`.
 
 ### Guardrails
+- **Cloud Run (`gcp/cloud-run.tf`)**: Keep `memory = "512Mi"` (required by Gen2), `min_instance_count >= 1` (avoids GitHub webhook timeouts), and explicit `cpu_idle = true` inside `resources` (omitting `cpu_idle` when `resources` is set implicitly enables instance-based billing).
 - **Security**: Keep `debug=False`, use `shlex.quote` for startup script arguments, use `hmac.compare_digest` / `secrets.compare_digest` for secret comparisons, never log raw webhook payloads or secrets, and never commit `.env` or `*.pem` files.
 - **Scope (`CONTRIBUTING.md`)**: Keep changes small, focused, and simple — avoid unrelated refactors, reformatting, or new dependencies unless requested.
 - **Formatting (`.editorconfig`)**: LF line endings, UTF-8, no trailing whitespace, 4 spaces for `.py`/`.html`, 2 spaces for `.tf`/`.tfvars`/`.yml`/`.md`, tabs for `.sh`.
